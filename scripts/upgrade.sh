@@ -106,6 +106,18 @@ function upgrade() {
   echo -e "\e[33mUpdating Broadcast scripts...\e[0m"
   /opt/broadcast/broadcast.sh update
 
+  # Download the new image BEFORE the stop: the download was the longest part of the downtime,
+  # and a failed download now leaves the site serving (nothing was stopped yet).
+  if ! _pull_upgrade_image "${target_version:-$(release_channel_tag)}"; then
+    echo -e "\e[31mDownloading the new version failed. Nothing was stopped: Broadcast keeps running.\e[0m"
+    return 1
+  fi
+
+  # POC (upgrade-downtime-poc): keep postgres running and recreate only app and job.
+  if [ "${BROADCAST_UPGRADE_KEEP_DB:-}" = "1" ]; then
+    exec /opt/broadcast/broadcast.sh _upgrade_continue "$target_version"
+  fi
+
   _arm_service_failsafe "Upgrade"
 
   if [ -n "$target_version" ]; then
@@ -122,6 +134,19 @@ function upgrade() {
   # Re-exec with updated scripts to ensure new code runs
   echo -e "\e[33mReloading with updated scripts...\e[0m"
   exec /opt/broadcast/broadcast.sh _upgrade_continue "$target_version"
+}
+
+# Downloads the image of VERSION with the current compose file, as the broadcast user (it has the
+# registry login). .image is not changed: the running stack keeps its image until the restart.
+_pull_upgrade_image() {
+  local version="$1" next="/opt/broadcast/.image.next"
+  docker_image_lines "$version" > "$next"
+  chmod 644 "$next"
+  echo -e "\e[33mDownloading Broadcast $version while Broadcast keeps running...\e[0m"
+  su - broadcast -c 'cd /opt/broadcast && set -a && source .image.next && set +a && docker compose pull app'
+  local rc=$?
+  rm -f "$next"
+  return $rc
 }
 
 function _upgrade_continue() {
@@ -230,8 +255,16 @@ function _upgrade_continue() {
   # Turn the optional runtime service on only for an image that contains it (scripts/plugins.sh)
   sync_plugin_runtime_profile || true
 
-  echo -e "\e[33mRestarting Broadcast service...\e[0m"
-  systemctl start broadcast
+  if [ "${BROADCAST_UPGRADE_KEEP_DB:-}" = "1" ]; then
+    # POC: postgres keeps running; only the containers of the Broadcast image are recreated.
+    # Every service of the active profiles but postgres: app, job, and plugins and egress when the
+    # runtime profile is on (they run the same image).
+    echo -e "\e[33mRecreating the Broadcast containers on the new image (postgres keeps running)...\e[0m"
+    su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose up -d --no-deps $(docker compose config --services | grep -vx postgres)'
+  else
+    echo -e "\e[33mRestarting Broadcast service...\e[0m"
+    systemctl start broadcast
+  fi
 
   # The service is running again — the window the fail-safe guards is closed.
   _disarm_service_failsafe

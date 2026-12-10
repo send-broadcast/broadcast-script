@@ -167,18 +167,24 @@ function release_channel_tag() {
   fi
 }
 
+# The .image lines for a version (the architecture-specific image). Also used to download the
+# image of an upgrade BEFORE the service stops (upgrade.sh).
+function docker_image_lines() {
+  local version="${1:-$(release_channel_tag)}"
+  if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+    echo "DOCKER_IMAGE=gitea.hostedapp.org/broadcast/broadcast-arm:${version}"
+    echo "TARGETARCH=arm64"
+  else
+    echo "DOCKER_IMAGE=gitea.hostedapp.org/broadcast/broadcast:${version}"
+  fi
+}
+
 function set_docker_image() {
   local version="${1:-$(release_channel_tag)}"
   local image_file="/opt/broadcast/.image"
   local version_file="/opt/broadcast/.current_version"
 
-  # Architecture detection
-  if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
-    echo "DOCKER_IMAGE=gitea.hostedapp.org/broadcast/broadcast-arm:${version}" > "$image_file"
-    echo "TARGETARCH=arm64" >> "$image_file"
-  else
-    echo "DOCKER_IMAGE=gitea.hostedapp.org/broadcast/broadcast:${version}" > "$image_file"
-  fi
+  docker_image_lines "$version" > "$image_file"
 
   # Track current version deployment state
   echo "${version}" > "$version_file"

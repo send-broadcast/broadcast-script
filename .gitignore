@@ -3,6 +3,7 @@
 docker-compose.override.yml
 .domain
 .image
+.image.next
 .current_version
 .other_domains
 .domain_history
