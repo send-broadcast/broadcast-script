@@ -148,6 +148,22 @@ assert_contains() {
     return 0
 }
 
+assert_not_contains() {
+    local haystack="$1"
+    local needle="$2"
+    local message="${3:-}"
+
+    if [[ "$haystack" == *"$needle"* ]]; then
+        echo -e "${RED}Assertion failed: '$haystack' contains '$needle'${NC}"
+        if [ -n "$message" ]; then
+            echo -e "${RED}Message: $message${NC}"
+        fi
+        TEST_FAILED=true
+        return 1
+    fi
+    return 0
+}
+
 assert_file_exists() {
     local file_path="$1"
     local message="${2:-}"

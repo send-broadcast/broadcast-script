@@ -442,6 +442,85 @@ test_downgrade_continue_failsafe_restarts_service_on_pull_failure() {
         ".current_version must be rolled back to the pre-downgrade version"
 }
 
+# --- the upgrade status for the app's status bar (app: UpgradeStatus) -----
+
+# Records the status file at each su call: the pull, then the recreate
+status_recording_su() {
+    harness_mock su 'f="$BROADCAST_ROOT/app/triggers/upgrade-status.json"
+case "$*" in
+  *"compose pull"*) cp "$f" "$BROADCAST_ROOT/status-at-pull" 2>/dev/null ;;
+  *"up -d --no-deps"*) cp "$f" "$BROADCAST_ROOT/status-at-recreate" 2>/dev/null ;;
+esac
+exit 0'
+}
+
+test_upgrade_continue_reports_each_step_to_the_app() {
+    status_recording_su
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null
+
+    assert_contains "$(cat "$SANDBOX_ROOT/status-at-pull" 2>/dev/null)" '"state":"downloading"' \
+        "the download is reported while it runs"
+    assert_contains "$(cat "$SANDBOX_ROOT/status-at-recreate" 2>/dev/null)" '"state":"restarting"' \
+        "the restart is reported before the containers go"
+    local final
+    final=$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json" 2>/dev/null)
+    assert_contains "$final" '"state":"done"' "the end is reported"
+    assert_contains "$final" '"version":"2.5.0"' "with the new version"
+    assert_contains "$final" '"from":"2.0.0"' "and the previous version"
+    assert_contains "$final" '"seconds":' "and how long it took"
+    assert_contains "$final" '"at":"' "with the time, so the app can drop an old status"
+    assert_not_contains "$(ls "$SANDBOX_ROOT/app/triggers")" "tmp" "the file is written whole (temp file + mv)"
+}
+
+test_upgrade_continue_reports_a_failure_to_the_app() {
+    harness_mock su 'case "$*" in *"compose pull"*) exit 1 ;; esac; exit 0'
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || true
+
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json" 2>/dev/null)" '"state":"failed"' \
+        "the app must see that the upgrade did not complete"
+}
+
+# "done" means Broadcast answers again: the new app runs its migrations and boots after the
+# recreate, and the bar says "restarting" until then (VM: compose up returned in 2 s, Puma answered
+# 26 s later).
+test_upgrade_continue_reports_done_only_when_the_app_answers() {
+    # Puma answers /up on the third try
+    harness_mock docker 'case "$*" in
+  *"exec app curl"*) n=$(cat "$BROADCAST_ROOT/up-tries" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$BROADCAST_ROOT/up-tries"
+                     [ "$n" -ge 3 ] && exit 0; exit 7 ;;
+esac
+exit 0'
+    local rc=0
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || rc=$?
+
+    assert_equals "0" "$rc" "the upgrade succeeds"
+    assert_equals "3" "$(cat "$SANDBOX_ROOT/up-tries")" "the upgrade waits until /up answers"
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"state":"done"'
+}
+
+# A long migration can outlast the wait. The upgrade is not rolled back then (the database may be
+# half migrated); the status stays "restarting" and the operator gets the diagnose hint.
+test_upgrade_continue_leaves_restarting_when_the_app_does_not_answer() {
+    harness_mock docker 'case "$*" in *"exec app curl"*) exit 7 ;; esac; exit 0'
+    local rc=0 output
+    output=$(sandbox_run "_upgrade_continue 2.5.0" "export BROADCAST_UPGRADE_UP_WAIT=6") || rc=$?
+
+    assert_equals "0" "$rc" "the new version is installed: no fail-safe rollback"
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"state":"restarting"'
+    assert_contains "$output" "diagnose" "the operator is told what to run"
+    assert_equals "0" "$(/usr/bin/grep -c "^systemctl restart broadcast$" "$SANDBOX_CALLS")" "no fail-safe restart"
+}
+
+# A version string comes from upgrade.txt (the app) or the command line: never raw into the JSON
+test_upgrade_status_keeps_only_safe_characters_of_the_version() {
+    sandbox_run 'write_upgrade_status downloading "3.17.0\",\"x\":\"1"' >/dev/null
+
+    local status
+    status=$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")
+    assert_not_contains "$status" '"x"' "a quote in the version must not add a field"
+    assert_contains "$status" '"state":"downloading"' "the status is still written"
+}
+
 run_upgrade_downgrade_tests() {
     echo "Running Upgrade/Downgrade Continuation Tests"
     echo "============================================"
@@ -479,6 +558,11 @@ run_upgrade_downgrade_tests() {
     run_test "test_upgrade_updates_then_continues_in_the_new_script_without_a_stop" test_upgrade_updates_then_continues_in_the_new_script_without_a_stop
     run_test "test_upgrade_update_failure_never_touches_the_service" test_upgrade_update_failure_never_touches_the_service
     run_test "test_downgrade_continue_failsafe_restarts_service_on_pull_failure" test_downgrade_continue_failsafe_restarts_service_on_pull_failure
+    run_test "test_upgrade_continue_reports_each_step_to_the_app" test_upgrade_continue_reports_each_step_to_the_app
+    run_test "test_upgrade_continue_reports_a_failure_to_the_app" test_upgrade_continue_reports_a_failure_to_the_app
+    run_test "test_upgrade_status_keeps_only_safe_characters_of_the_version" test_upgrade_status_keeps_only_safe_characters_of_the_version
+    run_test "test_upgrade_continue_reports_done_only_when_the_app_answers" test_upgrade_continue_reports_done_only_when_the_app_answers
+    run_test "test_upgrade_continue_leaves_restarting_when_the_app_does_not_answer" test_upgrade_continue_leaves_restarting_when_the_app_does_not_answer
 
     local result
     print_test_summary

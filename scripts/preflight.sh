@@ -161,6 +161,7 @@ function upgrade_preflight() {
       count=$(( $(head -1 "$deferral_file" 2>/dev/null || echo 0) + 1 ))
     fi
     printf '%s\n%s\n' "$count" "$target_version" > "$deferral_file"
+    write_upgrade_status deferred "$target_version" "\"jobs\":$((claimed)),\"sending\":$((sending))"
     echo "Deferring this automated upgrade (deferred ${count} time(s)); it will retry once the queue drains."
   else
     echo "Wait for the work to finish, or re-run with --force to upgrade anyway."

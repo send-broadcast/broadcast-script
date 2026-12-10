@@ -737,3 +737,25 @@ change_installation_domain() {
   
   return 0
 }
+
+# The upgrade status for the app's in-app status bar (the app reads it: UpgradeStatus in the
+# broadcast repo). One JSON object in app/triggers/upgrade-status.json, written whole (temp file +
+# mv) so the app never reads half a file:
+#   write_upgrade_status STATE [VERSION] [EXTRA]
+# STATE: deferred, downloading, restarting, done or failed. EXTRA: more JSON members, built by the
+# caller from numbers and upgrade_status_safe values only, for example '"jobs":1,"sending":2'.
+# The bar is a convenience: this never fails the caller.
+upgrade_status_safe() {
+  printf '%s' "${1:-}" | tr -cd 'A-Za-z0-9._-'
+}
+
+write_upgrade_status() {
+  local state="$1" version extra="${3:-}" dir="/opt/broadcast/app/triggers" json tmp
+  version=$(upgrade_status_safe "${2:-}")
+  json=$(printf '{"state":"%s","version":"%s",%s"at":"%s"}' "$(upgrade_status_safe "$state")" "$version" \
+    "${extra:+$extra,}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+  mkdir -p "$dir" 2>/dev/null || return 0
+  tmp=$(mktemp "$dir/.upgrade-status.XXXXXX" 2>/dev/null) || return 0
+  { printf '%s\n' "$json" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$dir/upgrade-status.json"; } || rm -f "$tmp"
+  return 0
+}

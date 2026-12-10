@@ -11,6 +11,7 @@
 # trap.
 _FAILSAFE_PREV_VERSION=""
 _FAILSAFE_OPERATION=""
+_FAILSAFE_TARGET=""
 
 _arm_service_failsafe() {
   _FAILSAFE_OPERATION="$1"
@@ -30,6 +31,7 @@ _run_service_failsafe() {
   fi
 
   echo -e "\e[31m${_FAILSAFE_OPERATION} failed (exit ${exit_code}). Restarting the previously installed version so the site stays up...\e[0m"
+  [ "$_FAILSAFE_OPERATION" = "Upgrade" ] && write_upgrade_status failed "$_FAILSAFE_TARGET"
 
   # Point .image back at the version whose image is already in the local
   # cache; `pull_policy: missing` then lets the start below succeed with
@@ -63,6 +65,21 @@ _start_broadcast_containers() {
     echo -e "\e[33mStarting Broadcast service...\e[0m"
     systemctl start broadcast
   fi
+}
+
+# Waits until the new app answers /up (Puma inside the container; Thruster's 80/443 answer at once
+# with its 502 page). The new app runs db:prepare first, so a long migration is part of this wait.
+# Returns 1 when BROADCAST_UPGRADE_UP_WAIT seconds (default 900) pass first.
+_wait_for_app_up() {
+  local limit="${BROADCAST_UPGRADE_UP_WAIT:-900}" waited=0
+  echo -e "\e[33mWaiting for Broadcast to answer (migrations run first)...\e[0m"
+  until docker exec app curl -fsS -m 2 -o /dev/null http://localhost:3000/up 2>/dev/null; do
+    if [ "$waited" -ge "$limit" ]; then
+      return 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
 }
 
 function upgrade() {
@@ -144,6 +161,8 @@ function _upgrade_continue() {
   if [ -z "$target_version" ]; then
     target_version="$(release_channel_tag)"
   fi
+  _FAILSAFE_TARGET="$target_version"
+  local started_at=$SECONDS
 
   # Install post-upgrade cleanup service if not present (for upgrades from older versions)
   if [ ! -f /etc/systemd/system/broadcast-post-upgrade-cleanup.service ]; then
@@ -224,6 +243,7 @@ function _upgrade_continue() {
   # Download the new image. The service normally still runs here, so the download (the longest
   # step) is no downtime, and a failed download changes nothing that serves.
   echo -e "\e[33mPulling Broadcast containers for version $target_version...\e[0m"
+  write_upgrade_status downloading "$target_version"
   su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose pull'
 
   # Heal container-writable ownership before the containers come back: on
@@ -240,10 +260,19 @@ function _upgrade_continue() {
   # Turn the optional runtime service on only for an image that contains it (scripts/plugins.sh)
   sync_plugin_runtime_profile || true
 
+  write_upgrade_status restarting "$target_version"
   _start_broadcast_containers
 
-  # The new version is up — the window the fail-safe guards is closed.
+  # The new version is installed — the window the fail-safe guards is closed. A slow boot after
+  # this point is not rolled back: the new app may have migrated the database already.
   _disarm_service_failsafe
+
+  if _wait_for_app_up; then
+    write_upgrade_status done "$target_version" \
+      "\"from\":\"$(upgrade_status_safe "$current_version")\",\"seconds\":$((SECONDS - started_at))"
+  else
+    echo -e "\e[33mBroadcast did not answer within ${BROADCAST_UPGRADE_UP_WAIT:-900} s. A long migration may still run: check again in a few minutes, or run './broadcast.sh diagnose'.\e[0m"
+  fi
 
   # Schedule post-upgrade image cleanup (runs after containers stabilize)
   echo -e "\e[33mScheduling post-upgrade Docker image cleanup...\e[0m"

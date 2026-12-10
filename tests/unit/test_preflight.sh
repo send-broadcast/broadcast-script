@@ -196,6 +196,19 @@ test_automated_upgrade_defers_without_reporting_failure() {
         "a deferred upgrade must not stop the service"
 }
 
+# The in-app status bar says what a deferred upgrade waits for (app: UpgradeStatus)
+test_automated_deferral_writes_the_upgrade_status_for_the_app() {
+    harness_stub_broadcast_sh
+    sandbox_run "upgrade --automated 2.5.0" 'export CLAIMED_MOCK=1; export SENDING_MOCK=2' >/dev/null || true
+
+    local status
+    status=$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json" 2>/dev/null)
+    assert_contains "$status" '"state":"deferred"' "the app must see the deferral"
+    assert_contains "$status" '"version":"2.5.0"' "with the requested version"
+    assert_contains "$status" '"jobs":1' "and the work it waits for"
+    assert_contains "$status" '"sending":2' "and the work it waits for"
+}
+
 # --- disconnecting database clients before shutdown -------------------------
 # Postgres under SIGTERM does a SMART shutdown: it waits for existing clients
 # to disconnect. The official image sets STOPSIGNAL SIGINT to get a fast
@@ -269,6 +282,7 @@ run_preflight_tests() {
     run_test "test_upgrade_force_bypasses_the_preflight" test_upgrade_force_bypasses_the_preflight
     run_test "test_upgrade_proceeds_normally_when_nothing_is_in_flight" test_upgrade_proceeds_normally_when_nothing_is_in_flight
     run_test "test_automated_upgrade_defers_without_reporting_failure" test_automated_upgrade_defers_without_reporting_failure
+    run_test "test_automated_deferral_writes_the_upgrade_status_for_the_app" test_automated_deferral_writes_the_upgrade_status_for_the_app
     run_test "test_disconnect_terminates_client_backends" test_disconnect_terminates_client_backends
     run_test "test_preflight_warns_about_plugins_that_do_not_support_the_target_without_blocking" test_preflight_warns_about_plugins_that_do_not_support_the_target_without_blocking
     run_test "test_preflight_warns_about_plugins_on_a_deprecated_plugin_api_without_blocking" test_preflight_warns_about_plugins_on_a_deprecated_plugin_api_without_blocking
