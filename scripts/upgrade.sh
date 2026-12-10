@@ -1,13 +1,14 @@
-# Fail-safe for the stop->start window. broadcast.sh runs under `set -e`,
+# Fail-safe for the upgrade/downgrade window. broadcast.sh runs under `set -e`,
 # so any failure between `systemctl stop broadcast` and the final
 # `systemctl start` used to abort the script with the service still
 # stopped — a customer-facing outage until a human ran restart
 # (2026-08-04 report; reproduced by smoke Phase 7b). The trap converts a
 # failed upgrade/downgrade into "previous version still serving": roll the
-# image pin back to the version that is already in the local cache, start
-# the service, and exit with the original failure code. It must be armed
-# separately on both sides of the `exec` re-entry — the process
-# replacement discards any armed trap.
+# image pin back to the version that is already in the local cache, bring
+# the Broadcast containers back on it (_start_broadcast_containers), and
+# exit with the original failure code. It must be armed separately on both
+# sides of the `exec` re-entry — the process replacement discards any armed
+# trap.
 _FAILSAFE_PREV_VERSION=""
 _FAILSAFE_OPERATION=""
 
@@ -37,13 +38,31 @@ _run_service_failsafe() {
     set_docker_image "$_FAILSAFE_PREV_VERSION" || true
   fi
 
-  if systemctl start broadcast; then
+  if _start_broadcast_containers || systemctl restart broadcast; then
     echo -e "\e[33mPrevious version restarted. ${_FAILSAFE_OPERATION} did NOT complete — review the error above and retry.\e[0m"
   else
     echo -e "\e[31mFail-safe restart also failed. Run './broadcast.sh restart', then './broadcast.sh diagnose' if the system stays down.\e[0m"
   fi
 
   exit "$exit_code"
+}
+
+# Brings the Broadcast containers up on the image in .image.
+# - The service runs (an upgrade never stops it): recreate every service of the active profiles but
+#   postgres (app, job, and plugins and egress when the runtime profile is on: they run the same
+#   image). postgres keeps running, so the site is down only while the containers are swapped;
+#   Thruster then serves public/502.html until Puma answers. The unit's foreground `compose up`
+#   stays active beside this (tested in a VM, tests/poc/upgrade_downtime_poc.sh).
+# - The service is stopped (a downgrade, or the upgrade() of an older script that stopped it):
+#   start it.
+_start_broadcast_containers() {
+  if systemctl is-active --quiet broadcast; then
+    echo -e "\e[33mRecreating the Broadcast containers on the new image (postgres keeps running)...\e[0m"
+    su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose up -d --no-deps $(docker compose config --services | grep -vx postgres)'
+  else
+    echo -e "\e[33mStarting Broadcast service...\e[0m"
+    systemctl start broadcast
+  fi
 }
 
 function upgrade() {
@@ -106,56 +125,20 @@ function upgrade() {
   echo -e "\e[33mUpdating Broadcast scripts...\e[0m"
   /opt/broadcast/broadcast.sh update
 
-  # Download the new image BEFORE the stop: the download was the longest part of the downtime,
-  # and a failed download now leaves the site serving (nothing was stopped yet).
-  if ! _pull_upgrade_image "${target_version:-$(release_channel_tag)}"; then
-    echo -e "\e[31mDownloading the new version failed. Nothing was stopped: Broadcast keeps running.\e[0m"
-    return 1
-  fi
-
-  # POC (upgrade-downtime-poc): keep postgres running and recreate only app and job.
-  if [ "${BROADCAST_UPGRADE_KEEP_DB:-}" = "1" ]; then
-    exec /opt/broadcast/broadcast.sh _upgrade_continue "$target_version"
-  fi
-
-  _arm_service_failsafe "Upgrade"
-
-  if [ -n "$target_version" ]; then
-    echo -e "\e[33mStopping Broadcast service for version-specific upgrade to $target_version...\e[0m"
-  else
-    echo -e "\e[33mStopping Broadcast service...\e[0m"
-  fi
-  # Close lingering database sessions first so postgres can shut down
-  # promptly instead of being SIGKILLed mid-checkpoint (see preflight.sh).
-  disconnect_database_clients
-
-  systemctl stop broadcast
-
-  # Re-exec with updated scripts to ensure new code runs
+  # Continue in the UPDATED script at once: this process still has the old functions loaded. The
+  # service keeps running: _upgrade_continue downloads the new image first and then recreates only
+  # the Broadcast containers (postgres keeps running), so the site is down for seconds, not for the
+  # download and a postgres restart.
   echo -e "\e[33mReloading with updated scripts...\e[0m"
   exec /opt/broadcast/broadcast.sh _upgrade_continue "$target_version"
-}
-
-# Downloads the image of VERSION with the current compose file, as the broadcast user (it has the
-# registry login). .image is not changed: the running stack keeps its image until the restart.
-_pull_upgrade_image() {
-  local version="$1" next="/opt/broadcast/.image.next"
-  docker_image_lines "$version" > "$next"
-  chmod 644 "$next"
-  echo -e "\e[33mDownloading Broadcast $version while Broadcast keeps running...\e[0m"
-  su - broadcast -c 'cd /opt/broadcast && set -a && source .image.next && set +a && docker compose pull app'
-  local rc=$?
-  rm -f "$next"
-  return $rc
 }
 
 function _upgrade_continue() {
   local target_version="${1:-}"
   local current_version=$(get_current_version)
 
-  # Re-arm after the exec re-entry: the service is stopped and stays
-  # stopped until the start below, so every failure in between needs the
-  # fail-safe.
+  # Re-arm after the exec re-entry: every failure from here to the recreate
+  # below must leave the previous version serving.
   _arm_service_failsafe "Upgrade"
 
   if [ -z "$target_version" ]; then
@@ -222,8 +205,9 @@ function _upgrade_continue() {
 
   # The broadcast.service unit was historically written only at install, so
   # template fixes (boot-resilience settings) never reached existing
-  # servers. Refresh it here — the service is stopped at this point, and
-  # the daemon-reload lands before the start below.
+  # servers. Refresh it here. A running service keeps its current unit until
+  # its next restart; a stopped one (older upgrade() script) starts with the
+  # new unit below.
   source /opt/broadcast/scripts/init-services.sh
   if refresh_broadcast_service; then
     echo -e "\e[33mbroadcast.service unit refreshed to the current template.\e[0m"
@@ -237,7 +221,8 @@ function _upgrade_continue() {
   # as the broadcast user, which reads them, and so does the start below.
   secure_env_files
 
-  # Upgrade the Broadcast containers
+  # Download the new image. The service normally still runs here, so the download (the longest
+  # step) is no downtime, and a failed download changes nothing that serves.
   echo -e "\e[33mPulling Broadcast containers for version $target_version...\e[0m"
   su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose pull'
 
@@ -255,18 +240,9 @@ function _upgrade_continue() {
   # Turn the optional runtime service on only for an image that contains it (scripts/plugins.sh)
   sync_plugin_runtime_profile || true
 
-  if [ "${BROADCAST_UPGRADE_KEEP_DB:-}" = "1" ]; then
-    # POC: postgres keeps running; only the containers of the Broadcast image are recreated.
-    # Every service of the active profiles but postgres: app, job, and plugins and egress when the
-    # runtime profile is on (they run the same image).
-    echo -e "\e[33mRecreating the Broadcast containers on the new image (postgres keeps running)...\e[0m"
-    su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose up -d --no-deps $(docker compose config --services | grep -vx postgres)'
-  else
-    echo -e "\e[33mRestarting Broadcast service...\e[0m"
-    systemctl start broadcast
-  fi
+  _start_broadcast_containers
 
-  # The service is running again — the window the fail-safe guards is closed.
+  # The new version is up — the window the fail-safe guards is closed.
   _disarm_service_failsafe
 
   # Schedule post-upgrade image cleanup (runs after containers stabilize)

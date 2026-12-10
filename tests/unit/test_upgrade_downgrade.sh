@@ -74,11 +74,14 @@ test_upgrade_continue_full_sequence_with_version() {
     assert_equals "2.5.0" "$(cat "$SANDBOX_ROOT/.current_version")" \
         ".current_version should track the new version"
 
-    # Pull as the broadcast user, then service start, then deferred cleanup
+    # The service runs during the whole upgrade: pull as the broadcast user, then recreate every
+    # service but postgres on the new image, then the deferred cleanup
     harness_assert_call_order \
-        "su - broadcast" \
-        "systemctl start broadcast" \
+        "docker compose pull" \
+        "docker compose up -d --no-deps" \
         "systemctl start broadcast-post-upgrade-cleanup.service --no-block"
+    harness_assert_called "grep -vx postgres" "postgres must keep running: it is not recreated"
+    harness_assert_not_called "systemctl stop broadcast" "an upgrade must never stop the service"
 
     # Audit trail records the transition
     assert_contains "$(cat "$SANDBOX_ROOT/.version_history")" "upgrade | 2.0.0 | 2.5.0" \
@@ -319,11 +322,13 @@ test_update_pulls_on_a_clean_tree() {
 # tests pin the fail-safe trap: report failure, roll the image pin back,
 # start the previous version on the way out.
 
-test_upgrade_continue_failsafe_restarts_service_on_pull_failure() {
+# The service is stopped when the upgrade() of an OLDER script (it stopped the service) re-execs
+# into this _upgrade_continue: the first upgrade after a script update on the same day.
+test_upgrade_continue_failsafe_starts_a_stopped_service_on_pull_failure() {
     harness_mock su 'exit 1'   # the explicit `docker compose pull` step fails
 
     local rc=0
-    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || rc=$?
+    sandbox_run "_upgrade_continue 2.5.0" "export SYSTEMCTL_IS_ACTIVE_RC=3" >/dev/null || rc=$?
     assert_not_equals "0" "$rc" "a failed upgrade must still exit nonzero"
 
     harness_assert_called "systemctl start broadcast" \
@@ -334,16 +339,60 @@ test_upgrade_continue_failsafe_restarts_service_on_pull_failure() {
         ".current_version must be rolled back to the pre-upgrade version"
 }
 
-test_upgrade_continue_starts_service_exactly_once_on_success() {
-    sandbox_run "_upgrade_continue 2.5.0" >/dev/null
+# The normal case: the service runs. The fail-safe recreates the Broadcast containers with the
+# previous image (postgres keeps running) and never stops or starts the whole stack.
+test_upgrade_continue_failsafe_recreates_with_the_previous_image_on_pull_failure() {
+    harness_mock su 'case "$*" in *"compose pull"*) exit 1 ;; esac; exit 0'
 
-    local count
-    count=$(/usr/bin/grep -c "^systemctl start broadcast$" "$SANDBOX_CALLS")
-    assert_equals "1" "$count" \
-        "the fail-safe must be disarmed on success — no second start from the trap"
+    local rc=0
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || rc=$?
+    assert_not_equals "0" "$rc" "a failed upgrade must still exit nonzero"
+
+    assert_contains "$(cat "$SANDBOX_ROOT/.image")" ":2.0.0" \
+        ".image must be rolled back to the pre-upgrade version"
+    harness_assert_call_order \
+        "docker compose pull" \
+        "docker compose up -d --no-deps"
+    assert_equals "0" "$(/usr/bin/grep -c "^systemctl start broadcast$" "$SANDBOX_CALLS")" \
+        "the fail-safe must not start the stack when it runs"
+    harness_assert_not_called "systemctl stop broadcast" "the fail-safe must not stop the stack"
 }
 
-test_upgrade_updates_before_stopping() {
+# Last resort: the recreate with the previous image fails too. A restart of the whole service then
+# brings the previous version back.
+test_upgrade_continue_failsafe_restarts_the_service_when_the_recreate_fails() {
+    harness_mock su 'exit 1'   # the pull and every compose up fail
+
+    local rc=0
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || rc=$?
+    assert_not_equals "0" "$rc" "a failed upgrade must still exit nonzero"
+
+    harness_assert_call_order \
+        "docker compose up -d --no-deps" \
+        "systemctl restart broadcast"
+}
+
+test_upgrade_continue_recreates_the_containers_exactly_once_on_success() {
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null
+
+    assert_equals "1" "$(/usr/bin/grep -c "docker compose up -d --no-deps" "$SANDBOX_CALLS")" \
+        "the fail-safe must be disarmed on success: no second recreate from the trap"
+    assert_equals "0" "$(/usr/bin/grep -c "^systemctl start broadcast$" "$SANDBOX_CALLS")" \
+        "a running service is not started again"
+}
+
+test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success() {
+    sandbox_run "_upgrade_continue 2.5.0" "export SYSTEMCTL_IS_ACTIVE_RC=3" >/dev/null
+
+    assert_equals "1" "$(/usr/bin/grep -c "^systemctl start broadcast$" "$SANDBOX_CALLS")" \
+        "a stopped service is started once; the fail-safe is disarmed on success"
+    harness_assert_not_called "docker compose up -d --no-deps" \
+        "a stopped stack has no postgres to keep: the whole service starts"
+}
+
+# The scripts update first (a failed git pull changes nothing), then the process re-execs into the
+# UPDATED script at once, so the new _upgrade_continue does the whole upgrade. Nothing stops.
+test_upgrade_updates_then_continues_in_the_new_script_without_a_stop() {
     harness_stub_broadcast_sh
     local rc=0
     sandbox_run "upgrade" >/dev/null || rc=$?
@@ -351,8 +400,10 @@ test_upgrade_updates_before_stopping() {
 
     harness_assert_call_order \
         "broadcast.sh update" \
-        "systemctl stop broadcast" \
         "broadcast.sh _upgrade_continue"
+    harness_assert_not_called "systemctl stop broadcast" "an upgrade must never stop the service"
+    harness_assert_not_called "docker compose pull" \
+        "the download belongs to the new script (_upgrade_continue), not the old process"
 }
 
 test_upgrade_update_failure_never_touches_the_service() {
@@ -378,8 +429,9 @@ STUB
 test_downgrade_continue_failsafe_restarts_service_on_pull_failure() {
     harness_mock su 'exit 1'
 
+    # A downgrade stops the service first, so the fail-safe finds it stopped
     local rc=0
-    sandbox_run "_downgrade_continue 1.5.0" >/dev/null || rc=$?
+    sandbox_run "_downgrade_continue 1.5.0" "export SYSTEMCTL_IS_ACTIVE_RC=3" >/dev/null || rc=$?
     assert_not_equals "0" "$rc" "a failed downgrade must still exit nonzero"
 
     harness_assert_called "systemctl start broadcast" \
@@ -419,9 +471,12 @@ run_upgrade_downgrade_tests() {
     run_test "test_downgrade_continue_full_sequence" test_downgrade_continue_full_sequence
     run_test "test_update_refuses_a_dirty_tree_with_guidance" test_update_refuses_a_dirty_tree_with_guidance
     run_test "test_update_pulls_on_a_clean_tree" test_update_pulls_on_a_clean_tree
-    run_test "test_upgrade_continue_failsafe_restarts_service_on_pull_failure" test_upgrade_continue_failsafe_restarts_service_on_pull_failure
-    run_test "test_upgrade_continue_starts_service_exactly_once_on_success" test_upgrade_continue_starts_service_exactly_once_on_success
-    run_test "test_upgrade_updates_before_stopping" test_upgrade_updates_before_stopping
+    run_test "test_upgrade_continue_failsafe_starts_a_stopped_service_on_pull_failure" test_upgrade_continue_failsafe_starts_a_stopped_service_on_pull_failure
+    run_test "test_upgrade_continue_failsafe_recreates_with_the_previous_image_on_pull_failure" test_upgrade_continue_failsafe_recreates_with_the_previous_image_on_pull_failure
+    run_test "test_upgrade_continue_failsafe_restarts_the_service_when_the_recreate_fails" test_upgrade_continue_failsafe_restarts_the_service_when_the_recreate_fails
+    run_test "test_upgrade_continue_recreates_the_containers_exactly_once_on_success" test_upgrade_continue_recreates_the_containers_exactly_once_on_success
+    run_test "test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success" test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success
+    run_test "test_upgrade_updates_then_continues_in_the_new_script_without_a_stop" test_upgrade_updates_then_continues_in_the_new_script_without_a_stop
     run_test "test_upgrade_update_failure_never_touches_the_service" test_upgrade_update_failure_never_touches_the_service
     run_test "test_downgrade_continue_failsafe_restarts_service_on_pull_failure" test_downgrade_continue_failsafe_restarts_service_on_pull_failure
 

@@ -24,17 +24,19 @@ teardown_sandbox() {
 
 # --- upgrade entry sequence ----------------------------------------------
 
-# Update runs BEFORE the stop (2026-08-04 incident: a failed git pull after
-# the stop left the site down) — mirrors the unit-level order test.
-test_upgrade_updates_stops_then_reexecs() {
+# Update runs first (2026-08-04 incident: a failed git pull after a stop
+# left the site down), then the re-exec into the updated script; nothing
+# stops (the new _upgrade_continue recreates only the Broadcast containers)
+# — mirrors the unit-level order test.
+test_upgrade_updates_then_reexecs_without_a_stop() {
     local rc=0
     sandbox_run "upgrade" >/dev/null || rc=$?
     assert_equals "0" "$rc" "upgrade entry should succeed"
 
     harness_assert_call_order \
         "broadcast.sh update" \
-        "systemctl stop broadcast" \
         "broadcast.sh _upgrade_continue"
+    harness_assert_not_called "systemctl stop broadcast" "an upgrade never stops the service"
 }
 
 test_upgrade_forwards_target_version_through_reexec() {
@@ -307,7 +309,7 @@ run_workflow_tests() {
     TEST_SETUP_FUNCTION="setup_sandbox"
     TEST_TEARDOWN_FUNCTION="teardown_sandbox"
 
-    run_test "test_upgrade_updates_stops_then_reexecs" test_upgrade_updates_stops_then_reexecs
+    run_test "test_upgrade_updates_then_reexecs_without_a_stop" test_upgrade_updates_then_reexecs_without_a_stop
     run_test "test_upgrade_forwards_target_version_through_reexec" test_upgrade_forwards_target_version_through_reexec
     run_test "test_upgrade_automated_edge_refused_without_marker" test_upgrade_automated_edge_refused_without_marker
     run_test "test_upgrade_automated_edge_allowed_with_marker" test_upgrade_automated_edge_allowed_with_marker

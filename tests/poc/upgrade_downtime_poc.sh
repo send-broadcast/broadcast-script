@@ -16,12 +16,17 @@
 #   poc-b     the same, with the next 20 s test migration       Thruster 0.1.28, CMD thrust bin/boot)
 # The change comes from the broadcast repo's working tree (BROADCAST_REPO, default ../broadcast).
 #
-# Runs:
-#   R0  time of a real download of an older release image (the download the baseline does while
-#       the site is down; the lab skips it, because its images are local)
-#   R1  release  -> poc-base   systemctl stop/start            (baseline)
-#   R2  poc-base -> poc-a      systemctl stop/start            (Thruster first + 502 page)
-#   R3  poc-a    -> poc-b      BROADCAST_UPGRADE_KEEP_DB=1     (+ postgres keeps running)
+# Runs (the scripts of this working tree: the upgrade never stops the service, downloads first and
+# recreates every service but postgres):
+#   R0  time of a real download of an older release image (the download the old upgrade did while
+#       the site was down; the lab skips it, because its images are local)
+#   R1  release  -> poc-a        the first upgrade onto the change (the release image still boots
+#                                the old way, the new one starts Thruster first)
+#   R2  poc-a    -> poc-b        the change on both sides
+#   R3  poc-b    -> poc-missing  a failed upgrade (no such image): the fail-safe keeps poc-b serving
+# poc-base (the release + a test migration, no change) is built for a manual baseline run.
+# Results of the first runs (2026-12-09, old scripts, systemctl stop/start): internal/TODO.md in
+# the broadcast repo ("Better upgrade experience").
 #
 # Usage: tests/poc/upgrade_downtime_poc.sh [--no-cleanup]
 # Needs BROADCAST_LICENSE_KEY (tests/smoke/.smoke-test.env), Vagrant, QEMU, vagrant-qemu.
@@ -156,6 +161,9 @@ docker build -q -f Dockerfile.base   --build-arg BASE=\$DOCKER_IMAGE --build-arg
 docker build -q -f Dockerfile.change --build-arg BASE=\$DOCKER_IMAGE --build-arg MIGRATIONS='20261209000001_poc_slow_1.rb' -t \$repo:poc-a-tmp .
 printf 'FROM %s\nCOPY --chown=1000:1000 20261209000002_poc_slow_2.rb /rails/db/migrate/\n' \$repo:poc-a-tmp | docker build -q -f - -t \$repo:poc-a .
 printf 'FROM %s\nCOPY --chown=1000:1000 20261209000003_poc_slow_3.rb /rails/db/migrate/\n' \$repo:poc-a | docker build -q -f - -t \$repo:poc-b .
+# docker image prune -af (the post-upgrade cleanup) keeps an image that a container uses, also a
+# stopped one: one stopped container per test image keeps them for the later runs.
+for t in 3.16.1 poc-base poc-a poc-b; do docker image inspect \$repo:\$t >/dev/null 2>&1 && docker create -q --name keep-\$t \$repo:\$t true >/dev/null; done
 docker images \$repo" > "$RESULTS_DIR/images.txt"
 
 # The lab's images exist only in the VM: "docker compose pull" becomes a no-op. Everything else is
@@ -198,14 +206,19 @@ s=\$(date +%s); su - broadcast -c \"/usr/bin/docker pull -q \$old\" >/dev/null; 
 /usr/bin/docker image inspect -f '{{.Size}}' \$old | awk '{printf \"R0 image size: %.0f MB\n\", \$1/1000000}'" | tee -a "$RESULTS_DIR/summary.txt"
 echo >> "$RESULTS_DIR/summary.txt"
 
-run_upgrade R1 poc-base ""
-run_upgrade R2 poc-a ""
-run_upgrade R3 poc-b "BROADCAST_UPGRADE_KEEP_DB=1"
+run_upgrade R1 poc-a ""
+run_upgrade R2 poc-b ""
 
-log "R3 checks: the systemd unit and the containers after an out-of-band recreate"
+log "R2 checks: the systemd unit and the containers after the recreate beside the unit"
 vm "echo \"broadcast.service: \$(systemctl is-active broadcast), restarts: \$(systemctl show -p NRestarts --value broadcast)\"
 /usr/bin/docker ps --format '{{.Names}} {{.Image}} {{.Status}}'
-journalctl -u broadcast --since '-5 min' --no-pager | tail -15" | tee "$RESULTS_DIR/R3.checks.txt"
+journalctl -u broadcast --since '-5 min' --no-pager | tail -15" | tee "$RESULTS_DIR/R2.checks.txt"
+
+run_upgrade R3 poc-missing ""
+log "R3 checks: a failed upgrade exits non-zero and poc-b keeps serving"
+vm "echo \"image pin: \$(cat /opt/broadcast/.image | head -1)\"
+/usr/bin/docker ps --format '{{.Names}} {{.Image}} {{.Status}}'" | tee "$RESULTS_DIR/R3.checks.txt"
+grep -q 'Previous version restarted' "$RESULTS_DIR/R3.upgrade.log" && echo "R3: fail-safe message present" | tee -a "$RESULTS_DIR/R3.checks.txt"
 
 log "A page other than /up during the window serves the same 502 page (any refresh, any path):"
 vm "curl -s -o /dev/null -w 'GET / after the upgrades -> %{http_code}\n' http://127.0.0.1/ || true"

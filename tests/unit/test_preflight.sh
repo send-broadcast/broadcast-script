@@ -172,7 +172,7 @@ test_upgrade_force_bypasses_the_preflight() {
     harness_stub_broadcast_sh
     sandbox_run "upgrade --force" 'export CLAIMED_MOCK=2' >/dev/null || true
 
-    harness_assert_called "systemctl stop broadcast" \
+    harness_assert_called "broadcast.sh _upgrade_continue" \
         "--force must proceed past the preflight"
 }
 
@@ -180,7 +180,7 @@ test_upgrade_proceeds_normally_when_nothing_is_in_flight() {
     harness_stub_broadcast_sh
     sandbox_run "upgrade" >/dev/null || true
 
-    harness_assert_called "systemctl stop broadcast" \
+    harness_assert_called "broadcast.sh _upgrade_continue" \
         "an idle system must upgrade as before"
 }
 
@@ -235,11 +235,14 @@ test_disconnect_never_aborts_when_postgres_is_unreachable() {
     assert_equals "0" "$rc" "an unreachable database must not abort the caller"
 }
 
-test_upgrade_disconnects_clients_before_stopping_the_service() {
+# An upgrade keeps postgres running (only the Broadcast containers are recreated), so there is no
+# postgres shutdown to speed up: a client session such as DBeaver stays connected.
+test_upgrade_leaves_database_clients_connected() {
     harness_stub_broadcast_sh
     sandbox_run "upgrade" 'export SESSIONS_MOCK="203.0.113.9 DBeaver idle"' >/dev/null || true
 
-    harness_assert_call_order "pg_terminate_backend" "systemctl stop broadcast"
+    harness_assert_not_called "pg_terminate_backend" "postgres keeps running during an upgrade"
+    harness_assert_not_called "systemctl stop broadcast" "an upgrade never stops the service"
 }
 
 test_stop_disconnects_clients_before_stopping_the_service() {
@@ -275,7 +278,7 @@ run_preflight_tests() {
     run_test "test_preflight_does_not_pass_a_strange_prerelease_target_to_the_app" test_preflight_does_not_pass_a_strange_prerelease_target_to_the_app
     run_test "test_disconnect_names_the_sessions_it_closed" test_disconnect_names_the_sessions_it_closed
     run_test "test_disconnect_never_aborts_when_postgres_is_unreachable" test_disconnect_never_aborts_when_postgres_is_unreachable
-    run_test "test_upgrade_disconnects_clients_before_stopping_the_service" test_upgrade_disconnects_clients_before_stopping_the_service
+    run_test "test_upgrade_leaves_database_clients_connected" test_upgrade_leaves_database_clients_connected
     run_test "test_stop_disconnects_clients_before_stopping_the_service" test_stop_disconnects_clients_before_stopping_the_service
 
     local result

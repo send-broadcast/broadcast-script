@@ -100,6 +100,8 @@ MOCK
 
 harness_install_default_mocks() {
     harness_mock systemctl 'if [ "${1:-}" = "is-enabled" ]; then exit "${SYSTEMCTL_IS_ENABLED_RC:-0}"; fi
+# Every unit is active unless a test says so (3 = inactive, as systemctl reports it)
+if [ "${1:-}" = "is-active" ]; then exit "${SYSTEMCTL_IS_ACTIVE_RC:-0}"; fi
 # No unit is in the failed state unless a test says so
 if [ "${1:-}" = "is-failed" ]; then exit "${SYSTEMCTL_IS_FAILED_RC:-1}"; fi
 exit 0'
