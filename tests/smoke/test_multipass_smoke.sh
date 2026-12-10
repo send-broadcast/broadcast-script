@@ -1055,17 +1055,16 @@ test_real_upgrade() {
 }
 
 # Phase 7b: the 2026-08-04 customer report, reproduced for real — an upgrade
-# that fails mid-window. broadcast.sh runs under `set -e`, and everything
-# between `systemctl stop broadcast` and the final `systemctl start` in
-# _upgrade_continue is a window where any failure aborts the script with the
-# service still stopped: the site stays DOWN until a human runs restart,
-# which is exactly what the customer reported. The registry is blackholed
+# that fails mid-window. broadcast.sh runs under `set -e`; that upgrade
+# stopped the service first, so a failure left the site DOWN until a human ran
+# restart. Since 2026-12-10 an upgrade does not stop the service (it downloads
+# first, then recreates the Broadcast containers; postgres keeps running), and
+# the fail-safe brings back the previous image. The registry is blackholed
 # (same /etc/hosts technique as Phase 5b) so the upgrade's explicit
-# `docker compose pull` fails inside that window.
+# `docker compose pull` fails.
 #
 # The assertions encode the REQUIRED behaviour — a failed upgrade must
-# report failure AND leave the previously-installed version serving — so
-# this phase runs RED against current code until the fail-safe ships.
+# report failure AND leave the previously-installed version serving.
 # A plain (latest-tag) upgrade is used deliberately: the old image is still
 # in the local cache under the same tag, so a fail-safe `systemctl start`
 # can succeed without registry access (pull_policy: missing). Rolling back
