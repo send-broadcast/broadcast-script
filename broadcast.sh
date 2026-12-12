@@ -250,7 +250,8 @@ main() {
       ;;
     _upgrade_continue)
       # Internal command: called after scripts update to run with new code
-      _upgrade_continue "${2:-}"
+      shift
+      _upgrade_continue "$@"
       ;;
     _downgrade_continue)
       # Internal command: called after scripts update to run with new code

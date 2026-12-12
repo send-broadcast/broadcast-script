@@ -169,14 +169,31 @@ function recover() {
 
   local container="${RECOVERY_CONTAINER:-app}"
 
+  # GUARD 0 -- does an upgrade restart the app right now?
+  #
+  # Since 3.17 an upgrade does not stop the service: it recreates the containers
+  # (postgres keeps running), and the new app migrates before Puma answers.
+  # upgrade.sh waits up to 15 minutes for that and writes "restarting" to the
+  # app's upgrade status. A long migration looks like the outage, and a restart
+  # (compose down, postgres too) would cut it. A status older than 30 minutes is
+  # left over and does not count.
+  local upgrade_status="/opt/broadcast/app/triggers/upgrade-status.json"
+  if [ -n "$(find "$upgrade_status" -mmin -30 2>/dev/null)" ] \
+     && grep -q '"state":"restarting"' "$upgrade_status" 2>/dev/null; then
+    consecutive_failures=0
+    _recovery_write_state
+    return 0
+  fi
+
   # GUARD 1 -- is there a container to recover at all?
   #
-  # `upgrade` runs: systemctl stop broadcast (compose down removes the
-  # containers) -> docker compose pull -> systemctl start broadcast. Between
-  # the stop and the start there is no app container, and the image pull sits in
-  # the middle, so that window is minutes. A probe fails there because there is
-  # nothing to probe, and restarting the service into a running upgrade fights
-  # the thing that removed the container in the first place.
+  # A downgrade (and the upgrade of a script older than 3.17) runs:
+  # systemctl stop broadcast (compose down removes the containers) -> docker
+  # compose pull -> systemctl start broadcast. Between the stop and the start
+  # there is no app container, and the image pull sits in the middle, so that
+  # window is minutes. A probe fails there because there is nothing to probe,
+  # and restarting the service into it fights the thing that removed the
+  # container in the first place.
   #
   # An absent or stopped container is a deploy, a stop, or an upgrade. Docker's
   # own restart: always and the operator own that case; recovery stays out. The

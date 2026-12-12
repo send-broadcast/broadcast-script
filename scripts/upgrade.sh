@@ -9,14 +9,46 @@
 # exit with the original failure code. It must be armed separately on both
 # sides of the `exec` re-entry — the process replacement discards any armed
 # trap.
+#
+# Since 3.17 an upgrade does not stop the service: the old version serves until the recreate. So the
+# fail-safe keeps the pin files as they were at arm time (byte for byte; a hand-edited .image or no
+# .current_version stays so) and touches the containers only when the recreate began
+# (_FAILSAFE_TOUCHED) or the service is stopped (a downgrade, or the upgrade() of an older script).
+# Before that point a failure changed nothing that serves (internal/REVIEW.md R6 of broadcast).
 _FAILSAFE_PREV_VERSION=""
+_FAILSAFE_PREV_IMAGE=""
+_FAILSAFE_HAD_IMAGE=""
+_FAILSAFE_HAD_VERSION=""
+_FAILSAFE_TOUCHED=""
 _FAILSAFE_OPERATION=""
 _FAILSAFE_TARGET=""
 
 _arm_service_failsafe() {
   _FAILSAFE_OPERATION="$1"
   _FAILSAFE_PREV_VERSION="$(get_current_version)"
+  _FAILSAFE_HAD_IMAGE=""
+  _FAILSAFE_HAD_VERSION=""
+  _FAILSAFE_TOUCHED=""
+  if [ -f /opt/broadcast/.image ]; then
+    _FAILSAFE_HAD_IMAGE="yes"
+    _FAILSAFE_PREV_IMAGE="$(cat /opt/broadcast/.image)"
+  fi
+  [ -f /opt/broadcast/.current_version ] && _FAILSAFE_HAD_VERSION="yes"
   trap _run_service_failsafe EXIT
+}
+
+# Puts .image and .current_version back as they were at arm time
+_restore_failsafe_pin() {
+  if [ -n "$_FAILSAFE_HAD_IMAGE" ]; then
+    printf '%s\n' "$_FAILSAFE_PREV_IMAGE" > /opt/broadcast/.image
+  elif [ "$_FAILSAFE_PREV_VERSION" != "unknown" ]; then
+    docker_image_lines "$_FAILSAFE_PREV_VERSION" > /opt/broadcast/.image || true
+  fi
+  if [ -n "$_FAILSAFE_HAD_VERSION" ]; then
+    echo "$_FAILSAFE_PREV_VERSION" > /opt/broadcast/.current_version
+  else
+    rm -f /opt/broadcast/.current_version
+  fi
 }
 
 _disarm_service_failsafe() {
@@ -30,15 +62,20 @@ _run_service_failsafe() {
     return 0
   fi
 
-  echo -e "\e[31m${_FAILSAFE_OPERATION} failed (exit ${exit_code}). Restarting the previously installed version so the site stays up...\e[0m"
   [ "$_FAILSAFE_OPERATION" = "Upgrade" ] && write_upgrade_status failed "$_FAILSAFE_TARGET"
+  rm -f /opt/broadcast/.image.next
 
   # Point .image back at the version whose image is already in the local
   # cache; `pull_policy: missing` then lets the start below succeed with
   # no registry access.
-  if [ -n "${_FAILSAFE_PREV_VERSION:-}" ] && [ "$_FAILSAFE_PREV_VERSION" != "unknown" ]; then
-    set_docker_image "$_FAILSAFE_PREV_VERSION" || true
+  _restore_failsafe_pin
+
+  if [ -z "$_FAILSAFE_TOUCHED" ] && systemctl is-active --quiet broadcast; then
+    echo -e "\e[33m${_FAILSAFE_OPERATION} failed (exit ${exit_code}) before any container changed. The previous version keeps running. Review the error above and retry.\e[0m"
+    exit "$exit_code"
   fi
+
+  echo -e "\e[31m${_FAILSAFE_OPERATION} failed (exit ${exit_code}). Restarting the previously installed version so the site stays up...\e[0m"
 
   if _start_broadcast_containers || systemctl restart broadcast; then
     echo -e "\e[33mPrevious version restarted. ${_FAILSAFE_OPERATION} did NOT complete — review the error above and retry.\e[0m"
@@ -147,11 +184,21 @@ function upgrade() {
   # the Broadcast containers (postgres keeps running), so the site is down for seconds, not for the
   # download and a postgres restart.
   echo -e "\e[33mReloading with updated scripts...\e[0m"
-  exec /opt/broadcast/broadcast.sh _upgrade_continue "$target_version"
+  exec /opt/broadcast/broadcast.sh _upgrade_continue "$target_version" ${automated:+--automated} ${force:+--force}
 }
 
+# _upgrade_continue [version] [--automated] [--force]. The upgrade() of an older script passes the
+# version only.
 function _upgrade_continue() {
-  local target_version="${1:-}"
+  local target_version="" automated="" force=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --automated) automated="yes" ;;
+      --force) force="yes" ;;
+      *) target_version="$1" ;;
+    esac
+    shift
+  done
   local current_version=$(get_current_version)
 
   # Re-arm after the exec re-entry: every failure from here to the recreate
@@ -232,9 +279,11 @@ function _upgrade_continue() {
     echo -e "\e[33mbroadcast.service unit refreshed to the current template.\e[0m"
   fi
 
-  # Set docker image for target version
-  echo -e "\e[33mSetting Docker image for version $target_version...\e[0m"
-  set_docker_image "$target_version"
+  # The image lines of the target version, for the download only. .image and .current_version keep
+  # the old version until the recreate below: a restart in the download window (a reboot, recover.sh,
+  # an operator) starts the version that serves, not a new one with no preflight (REVIEW R7).
+  docker_image_lines "$target_version" > /opt/broadcast/.image.next
+  chown broadcast:broadcast /opt/broadcast/.image.next 2>/dev/null || true
 
   # The env files: broadcast:broadcast, mode 600 (see common.sh). Before the pull: it runs Compose
   # as the broadcast user, which reads them, and so does the start below.
@@ -244,7 +293,7 @@ function _upgrade_continue() {
   # step) is no downtime, and a failed download changes nothing that serves.
   echo -e "\e[33mPulling Broadcast containers for version $target_version...\e[0m"
   write_upgrade_status downloading "$target_version"
-  su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose pull'
+  su - broadcast -c 'cd /opt/broadcast && set -a && source .image.next && set +a && docker compose pull'
 
   # Heal container-writable ownership before the containers come back: on
   # hosts where the broadcast user is not uid 1000, older installs left the
@@ -260,6 +309,32 @@ function _upgrade_continue() {
   # Turn the optional runtime service on only for an image that contains it (scripts/plugins.sh)
   sync_plugin_runtime_profile || true
 
+  # The preflight ran before the download, which can take minutes: a send or a job may have started
+  # since. The recreate stops the job container, so look again (REVIEW R3). An automated upgrade waits
+  # (trigger.sh retries every minute; the image is in the cache now). Not when the service is stopped:
+  # nothing runs then.
+  if [ -z "$force" ] && systemctl is-active --quiet broadcast; then
+    local claimed sending
+    read -r claimed sending <<< "$(upgrade_work_counts)"
+    if [ $((claimed + sending)) -gt 0 ]; then
+      rm -f /opt/broadcast/.image.next
+      echo -e "\e[33mWork started during the download: ${claimed} job(s) running, ${sending} broadcast(s) queueing or sending.\e[0m"
+      if [ -n "$automated" ]; then
+        _disarm_service_failsafe
+        upgrade_defer "$target_version" "$claimed" "$sending"
+        return 0
+      fi
+      echo "The previous version keeps running. Wait for the work to finish, or re-run with --force to upgrade anyway."
+      return 1
+    fi
+  fi
+
+  # The point where the running version changes
+  echo -e "\e[33mSetting Docker image for version $target_version...\e[0m"
+  _FAILSAFE_TOUCHED="yes"
+  set_docker_image "$target_version"
+  rm -f /opt/broadcast/.image.next
+
   write_upgrade_status restarting "$target_version"
   _start_broadcast_containers
 
@@ -267,19 +342,29 @@ function _upgrade_continue() {
   # this point is not rolled back: the new app may have migrated the database already.
   _disarm_service_failsafe
 
+  local answered=""
   if _wait_for_app_up; then
+    answered="yes"
     write_upgrade_status done "$target_version" \
       "\"from\":\"$(upgrade_status_safe "$current_version")\",\"seconds\":$((SECONDS - started_at))"
   else
+    # Not rolled back: the new app may have migrated the database. The app shows "slow" with the
+    # diagnose hint (REVIEW R4).
+    write_upgrade_status slow "$target_version"
     echo -e "\e[33mBroadcast did not answer within ${BROADCAST_UPGRADE_UP_WAIT:-900} s. A long migration may still run: check again in a few minutes, or run './broadcast.sh diagnose'.\e[0m"
+  fi
+
+  # Log version change to history
+  log_version_change "upgrade" "$current_version" "$target_version"
+
+  if [ -z "$answered" ]; then
+    echo -e "\e[33mBroadcast $target_version is installed but did not answer yet. The previous image is kept for a downgrade.\e[0m"
+    return 0
   fi
 
   # Schedule post-upgrade image cleanup (runs after containers stabilize)
   echo -e "\e[33mScheduling post-upgrade Docker image cleanup...\e[0m"
   systemctl start broadcast-post-upgrade-cleanup.service --no-block
-
-  # Log version change to history
-  log_version_change "upgrade" "$current_version" "$target_version"
 
   if [ "$target_version" != "latest" ] && [ "$target_version" != "beta" ]; then
     echo -e "\e[32mBroadcast upgrade to version $target_version completed successfully!\e[0m"

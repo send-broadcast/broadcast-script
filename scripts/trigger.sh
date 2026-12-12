@@ -1,3 +1,22 @@
+# Takes the upgrade lock (fd 9) for the rest of this run; fails when another run holds it. A host
+# with no flock (not Ubuntu) runs with no lock, as before.
+_trigger_take_upgrade_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  exec 9>/opt/broadcast/.upgrade.lock
+  flock -n 9
+}
+
+# Runs the upgrade. When it stops before it reports a state of its own (a failed script update), the
+# app still shows "requested": report the failure.
+_trigger_run_upgrade() {
+  local rc=0
+  /opt/broadcast/broadcast.sh upgrade --automated "$@" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q '"state":"queued"' /opt/broadcast/app/triggers/upgrade-status.json 2>/dev/null; then
+    write_upgrade_status failed "${1:-}"
+  fi
+  return "$rc"
+}
+
 function trigger() {
   # Ensure BROADCAST_MANAGED is set in app/.env for managed installations
   local app_env="/opt/broadcast/app/.env"
@@ -11,14 +30,17 @@ function trigger() {
   # as "system unavailable", so leaving it in place through a deferral that
   # may last hours would show a maintenance state the whole time. The deferral
   # record carries the request instead (line 1 count, line 2 target version).
-  if [ ! -f "/opt/broadcast/app/triggers/upgrade.txt" ] && [ -f "/opt/broadcast/.upgrade_deferred" ]; then
+  #
+  # One upgrade at a time: the app serves during an upgrade (3.17), so a second request can arrive
+  # while one runs. It waits in upgrade.txt for a later minute. The lock is held until this run ends.
+  if { [ -f "/opt/broadcast/app/triggers/upgrade.txt" ] || [ -f "/opt/broadcast/.upgrade_deferred" ]; } \
+     && ! _trigger_take_upgrade_lock; then
+    echo "[$(date)] an upgrade runs: the request waits"
+  elif [ ! -f "/opt/broadcast/app/triggers/upgrade.txt" ] && [ -f "/opt/broadcast/.upgrade_deferred" ]; then
     deferred_version=$(sed -n '2p' "/opt/broadcast/.upgrade_deferred" 2>/dev/null || echo "")
     echo "[$(date)] retrying previously deferred upgrade${deferred_version:+ to $deferred_version}"
-    /opt/broadcast/broadcast.sh upgrade --automated ${deferred_version:+$deferred_version}
-  fi
-
-  # Check if the upgrade.txt file exists in the triggers directory
-  if [ -f "/opt/broadcast/app/triggers/upgrade.txt" ]; then
+    _trigger_run_upgrade ${deferred_version:+$deferred_version}
+  elif [ -f "/opt/broadcast/app/triggers/upgrade.txt" ]; then
     # Read the content of the upgrade.txt file
     trigger_content=$(cat "/opt/broadcast/app/triggers/upgrade.txt" 2>/dev/null || echo "")
     
@@ -30,23 +52,24 @@ function trigger() {
     if [ "$trigger_content" = "edge" ] || echo "$trigger_content" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9\.-]+)?(\+[a-zA-Z0-9\.-]+)?$'; then
       target_version="$trigger_content"
       echo "[$(date)] upgrade triggered with target version: $target_version"
-      
-      # Remove the upgrade.txt file
+
+      # The app shows "requested" while upgrade.txt exists. Report the request before the file goes,
+      # or the app's upgrade screen sees no status (or an old result) until "downloading".
+      write_upgrade_status queued "$target_version"
       rm "/opt/broadcast/app/triggers/upgrade.txt"
-      
-      # Run upgrade with version parameter
-      /opt/broadcast/broadcast.sh upgrade --automated "$target_version"
+
+      _trigger_run_upgrade "$target_version"
       
       echo "[$(date)] upgrade to version $target_version completed"
     else
       # Fallback to standard upgrade for invalid/empty version content
       echo "[$(date)] upgrade triggered (fallback mode - invalid or empty version content: '$trigger_content')"
       
-      # Remove the upgrade.txt file
+      write_upgrade_status queued ""
       rm "/opt/broadcast/app/triggers/upgrade.txt"
-      
+
       # Run standard upgrade without version
-      /opt/broadcast/broadcast.sh upgrade --automated
+      _trigger_run_upgrade
       
       echo "[$(date)] upgrade completed (fallback mode)"
     fi

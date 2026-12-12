@@ -117,6 +117,30 @@ _preflight_plugin_api_warnings() {
 
 # upgrade_preflight [--automated] [target_version]
 # Exit 0 = safe to proceed. Exit 1 = work in flight.
+# The work an upgrade would cut: "<claimed jobs> <queueing or sending broadcasts>". Also read again by
+# _upgrade_continue just before the recreate: the download between the two can take minutes.
+function upgrade_work_counts() {
+  local claimed sending
+  claimed=$(_preflight_count "broadcast_queue_production" \
+    "SELECT COUNT(*) FROM solid_queue_claimed_executions")
+  sending=$(_preflight_count "broadcast_primary_production" \
+    "SELECT COUNT(*) FROM broadcasts WHERE status IN (2, 3)")
+  echo "$claimed $sending"
+}
+
+# Records a deferred automated upgrade: trigger.sh retries it every minute (line 1 count, line 2 the
+# target version), and the app shows the wait.
+function upgrade_defer() {
+  local target_version="$1" claimed="$2" sending="$3" deferral_file count=1
+  deferral_file=$(_preflight_deferral_file)
+  if [ -f "$deferral_file" ]; then
+    count=$(( $(head -1 "$deferral_file" 2>/dev/null || echo 0) + 1 ))
+  fi
+  printf '%s\n%s\n' "$count" "$target_version" > "$deferral_file"
+  write_upgrade_status deferred "$target_version" "\"jobs\":$((claimed)),\"sending\":$((sending))"
+  echo "Deferring this automated upgrade (deferred ${count} time(s)); it will retry once the queue drains."
+}
+
 function upgrade_preflight() {
   local automated="" target_version=""
   while [ $# -gt 0 ]; do
@@ -134,10 +158,7 @@ function upgrade_preflight() {
   deferral_file=$(_preflight_deferral_file)
 
   local claimed sending reasons=""
-  claimed=$(_preflight_count "broadcast_queue_production" \
-    "SELECT COUNT(*) FROM solid_queue_claimed_executions")
-  sending=$(_preflight_count "broadcast_primary_production" \
-    "SELECT COUNT(*) FROM broadcasts WHERE status IN (2, 3)")
+  read -r claimed sending <<< "$(upgrade_work_counts)"
 
   if [ "$claimed" -gt 0 ]; then
     reasons="${reasons}  - ${claimed} job(s) mid-execution (a worker is running them right now)\n"
@@ -156,13 +177,7 @@ function upgrade_preflight() {
   printf "%b" "$reasons"
 
   if [ -n "$automated" ]; then
-    local count=1
-    if [ -f "$deferral_file" ]; then
-      count=$(( $(head -1 "$deferral_file" 2>/dev/null || echo 0) + 1 ))
-    fi
-    printf '%s\n%s\n' "$count" "$target_version" > "$deferral_file"
-    write_upgrade_status deferred "$target_version" "\"jobs\":$((claimed)),\"sending\":$((sending))"
-    echo "Deferring this automated upgrade (deferred ${count} time(s)); it will retry once the queue drains."
+    upgrade_defer "$target_version" "$claimed" "$sending"
   else
     echo "Wait for the work to finish, or re-run with --force to upgrade anyway."
   fi

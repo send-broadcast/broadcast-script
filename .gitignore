@@ -3,12 +3,14 @@
 docker-compose.override.yml
 .domain
 .image
+.image.next
 .current_version
 .other_domains
 .domain_history
 .version_history
 .install_complete
 .upgrade_deferred
+.upgrade.lock
 .edge_enabled
 .no_auto_recovery
 .no_auto_recovery_alerts

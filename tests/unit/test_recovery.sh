@@ -106,6 +106,26 @@ test_third_consecutive_failure_restarts_the_service() {
         "three consecutive failed Puma probes is the 2026-08-15 signature and must trigger recovery"
 }
 
+# An upgrade recreates the containers and the new app migrates before Puma answers; upgrade.sh waits up
+# to 15 minutes for that. A long migration looks like the outage, and a restart then (compose down,
+# postgres too) would cut it (internal/REVIEW.md R8 of broadcast). Recovery stays out while the app's
+# upgrade status says "restarting".
+test_no_restart_while_an_upgrade_restarts() {
+    settle_container
+    printf '{"state":"restarting","version":"3.17.0","at":"2026-12-12T10:00:00Z"}' > "$SANDBOX_ROOT/app/triggers/upgrade-status.json"
+    run_probes 000 5
+    assert_equals "0" "$(restarts_logged)" "a migration of an upgrade is not an outage"
+}
+
+# A "restarting" status that an upgrade left behind long ago does not turn recovery off
+test_an_old_restarting_status_does_not_stop_recovery() {
+    settle_container
+    printf '{"state":"restarting","version":"3.17.0","at":"2026-12-12T10:00:00Z"}' > "$SANDBOX_ROOT/app/triggers/upgrade-status.json"
+    touch -t 202601010000 "$SANDBOX_ROOT/app/triggers/upgrade-status.json"
+    run_probes 000 3
+    assert_equals "1" "$(restarts_logged)" "recovery works again after the upgrade window"
+}
+
 # The stack may be down because the broadcast user cannot read an env file (an admin changed its
 # owner). Recovery's restart must bring it back, so it puts the env files right first.
 test_the_recovery_restart_works_when_an_env_file_had_the_wrong_owner() {
@@ -494,6 +514,8 @@ run_recovery_tests() {
     run_test "test_healthy_puma_never_restarts" test_healthy_puma_never_restarts
     run_test "test_two_consecutive_failures_do_not_restart" test_two_consecutive_failures_do_not_restart
     run_test "test_third_consecutive_failure_restarts_the_service" test_third_consecutive_failure_restarts_the_service
+    run_test "test_no_restart_while_an_upgrade_restarts" test_no_restart_while_an_upgrade_restarts
+    run_test "test_an_old_restarting_status_does_not_stop_recovery" test_an_old_restarting_status_does_not_stop_recovery
     run_test "test_the_recovery_restart_works_when_an_env_file_had_the_wrong_owner" test_the_recovery_restart_works_when_an_env_file_had_the_wrong_owner
     run_test "test_a_service_in_its_restart_loop_on_a_file_of_another_user_comes_back" test_a_service_in_its_restart_loop_on_a_file_of_another_user_comes_back
     run_test "test_a_failed_service_on_a_file_of_a_uid_with_no_name_is_started" test_a_failed_service_on_a_file_of_a_uid_with_no_name_is_started

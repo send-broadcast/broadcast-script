@@ -339,34 +339,56 @@ test_upgrade_continue_failsafe_starts_a_stopped_service_on_pull_failure() {
         ".current_version must be rolled back to the pre-upgrade version"
 }
 
-# The normal case: the service runs. The fail-safe recreates the Broadcast containers with the
-# previous image (postgres keeps running) and never stops or starts the whole stack.
-test_upgrade_continue_failsafe_recreates_with_the_previous_image_on_pull_failure() {
+# The normal case: the service runs and the download fails. Nothing that serves has changed yet: the
+# fail-safe leaves the containers alone and the pin files as they were, byte for byte (REVIEW R6).
+test_upgrade_continue_failsafe_leaves_a_serving_stack_alone_on_pull_failure() {
+    printf 'DOCKER_IMAGE=registry.example/custom:2.0.0\nTARGETARCH=arm64\n' > "$SANDBOX_ROOT/.image"
     harness_mock su 'case "$*" in *"compose pull"*) exit 1 ;; esac; exit 0'
 
     local rc=0
     sandbox_run "_upgrade_continue 2.5.0" >/dev/null || rc=$?
     assert_not_equals "0" "$rc" "a failed upgrade must still exit nonzero"
 
-    assert_contains "$(cat "$SANDBOX_ROOT/.image")" ":2.0.0" \
-        ".image must be rolled back to the pre-upgrade version"
-    harness_assert_call_order \
-        "docker compose pull" \
-        "docker compose up -d --no-deps"
-    assert_equals "0" "$(/usr/bin/grep -c "^systemctl start broadcast$" "$SANDBOX_CALLS")" \
-        "the fail-safe must not start the stack when it runs"
+    assert_equals "$(printf 'DOCKER_IMAGE=registry.example/custom:2.0.0\nTARGETARCH=arm64')" "$(cat "$SANDBOX_ROOT/.image")" \
+        ".image must be the file it was, byte for byte"
+    assert_equals "2.0.0" "$(cat "$SANDBOX_ROOT/.current_version")" ".current_version must not change"
+    harness_assert_not_called "docker compose up -d --no-deps" "the serving containers must not be recreated"
+    assert_equals "0" "$(/usr/bin/grep -c "^systemctl restart broadcast$" "$SANDBOX_CALLS")" "the stack must not be restarted"
     harness_assert_not_called "systemctl stop broadcast" "the fail-safe must not stop the stack"
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"state":"failed"' "the app is told"
 }
 
-# Last resort: the recreate with the previous image fails too. A restart of the whole service then
-# brings the previous version back.
-test_upgrade_continue_failsafe_restarts_the_service_when_the_recreate_fails() {
-    harness_mock su 'exit 1'   # the pull and every compose up fail
+# No .current_version (an old or hand-made install): the previous version is unknown. The fail-safe must
+# still not touch a stack that serves (REVIEW R6: it recreated on the new, missing image, then ran a
+# restart that took the whole stack down).
+test_upgrade_continue_failsafe_with_an_unknown_version_leaves_a_serving_stack_alone() {
+    rm -f "$SANDBOX_ROOT/.current_version"
+    printf 'DOCKER_IMAGE=registry.example/custom:2.0.0\n' > "$SANDBOX_ROOT/.image"
+    harness_mock su 'case "$*" in *"compose pull"*) exit 1 ;; esac; exit 0'
+
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || true
+
+    assert_contains "$(cat "$SANDBOX_ROOT/.image")" "custom:2.0.0" ".image must not point at the new image"
+    assert_file_not_exists "$SANDBOX_ROOT/.current_version" ".current_version stays absent"
+    harness_assert_not_called "docker compose up -d --no-deps" "no recreate"
+    assert_equals "0" "$(/usr/bin/grep -c "^systemctl restart broadcast$" "$SANDBOX_CALLS")" "no restart"
+}
+
+# The recreate on the new image fails. The fail-safe puts the previous pin back (byte for byte) and
+# recreates on it; when that fails too, a restart of the whole service brings the previous version back.
+test_upgrade_continue_failsafe_restores_and_restarts_when_the_recreate_fails() {
+    printf 'DOCKER_IMAGE=registry.example/custom:2.0.0\n' > "$SANDBOX_ROOT/.image"
+    harness_mock su 'case "$*" in *"up -d --no-deps"*) exit 1 ;; esac; exit 0'
 
     local rc=0
     sandbox_run "_upgrade_continue 2.5.0" >/dev/null || rc=$?
     assert_not_equals "0" "$rc" "a failed upgrade must still exit nonzero"
 
+    assert_equals "DOCKER_IMAGE=registry.example/custom:2.0.0" "$(cat "$SANDBOX_ROOT/.image")" \
+        ".image must be the previous file again"
+    assert_equals "2.0.0" "$(cat "$SANDBOX_ROOT/.current_version")" ".current_version must be the previous version"
+    assert_equals "2" "$(/usr/bin/grep -c "docker compose up -d --no-deps" "$SANDBOX_CALLS")" \
+        "the new image, then the previous one"
     harness_assert_call_order \
         "docker compose up -d --no-deps" \
         "systemctl restart broadcast"
@@ -404,6 +426,18 @@ test_upgrade_updates_then_continues_in_the_new_script_without_a_stop() {
     harness_assert_not_called "systemctl stop broadcast" "an upgrade must never stop the service"
     harness_assert_not_called "docker compose pull" \
         "the download belongs to the new script (_upgrade_continue), not the old process"
+}
+
+# The re-check before the recreate defers only an automated run, and --force skips it: the flags must
+# reach the new script
+test_upgrade_passes_its_flags_to_the_new_script() {
+    harness_stub_broadcast_sh
+    sandbox_run "upgrade --automated 2.5.0" >/dev/null || true
+    harness_assert_called "broadcast.sh _upgrade_continue 2.5.0 --automated" "an automated run stays automated"
+
+    : > "$SANDBOX_CALLS"
+    sandbox_run "upgrade --force 2.5.0" >/dev/null || true
+    harness_assert_called "broadcast.sh _upgrade_continue 2.5.0 --force" "--force reaches the new script"
 }
 
 test_upgrade_update_failure_never_touches_the_service() {
@@ -499,16 +533,92 @@ exit 0'
 }
 
 # A long migration can outlast the wait. The upgrade is not rolled back then (the database may be
-# half migrated); the status stays "restarting" and the operator gets the diagnose hint.
-test_upgrade_continue_leaves_restarting_when_the_app_does_not_answer() {
+# half migrated). The app is told ("slow": its screen gives the diagnose hint and a way back), the
+# script does not say "completed successfully", and the previous image stays for a downgrade (REVIEW R4).
+test_upgrade_continue_reports_slow_when_the_app_does_not_answer() {
     harness_mock docker 'case "$*" in *"exec app curl"*) exit 7 ;; esac; exit 0'
     local rc=0 output
     output=$(sandbox_run "_upgrade_continue 2.5.0" "export BROADCAST_UPGRADE_UP_WAIT=6") || rc=$?
 
     assert_equals "0" "$rc" "the new version is installed: no fail-safe rollback"
-    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"state":"restarting"'
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"state":"slow"'
     assert_contains "$output" "diagnose" "the operator is told what to run"
+    assert_not_contains "$output" "completed successfully" "it is not reported as a success"
+    harness_assert_not_called "broadcast-post-upgrade-cleanup" "the previous image is kept"
     assert_equals "0" "$(/usr/bin/grep -c "^systemctl restart broadcast$" "$SANDBOX_CALLS")" "no fail-safe restart"
+}
+
+# --- the download comes before any change that a restart would pick up (REVIEW R3, R7) -------
+
+# Records the pin files at the pull
+pin_recording_su() {
+    harness_mock su 'case "$*" in
+  *"compose pull"*) cp "$BROADCAST_ROOT/.image" "$BROADCAST_ROOT/image-at-pull" 2>/dev/null
+                    cp "$BROADCAST_ROOT/.current_version" "$BROADCAST_ROOT/version-at-pull" 2>/dev/null
+                    cp "$BROADCAST_ROOT/.image.next" "$BROADCAST_ROOT/next-at-pull" 2>/dev/null ;;
+esac
+exit 0'
+}
+
+# work_mock <claimed jobs> <sending broadcasts>: the in-flight counts of the preflight queries
+work_mock() {
+    harness_mock docker "case \"\$*\" in
+  *solid_queue_claimed_executions*) echo $1 ;;
+  *'broadcasts WHERE'*) echo $2 ;;
+esac
+exit 0"
+}
+
+# While the old version serves, a restart (reboot, recover.sh, an operator) must start the OLD version:
+# .image and .current_version change only just before the recreate.
+test_upgrade_continue_downloads_before_it_changes_the_pin() {
+    printf 'DOCKER_IMAGE=gitea.hostedapp.org/broadcast/broadcast:2.0.0\n' > "$SANDBOX_ROOT/.image"
+    pin_recording_su
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null
+
+    assert_contains "$(cat "$SANDBOX_ROOT/image-at-pull" 2>/dev/null)" ":2.0.0" ".image names the old image during the download"
+    assert_equals "2.0.0" "$(cat "$SANDBOX_ROOT/version-at-pull" 2>/dev/null)" ".current_version too"
+    assert_contains "$(cat "$SANDBOX_ROOT/next-at-pull" 2>/dev/null)" ":2.5.0" "the download uses the new image"
+    assert_contains "$(cat "$SANDBOX_ROOT/.image")" ":2.5.0" "the pin moves for the recreate"
+    assert_file_not_exists "$SANDBOX_ROOT/.image.next" "the download file is removed"
+}
+
+# The preflight ran before the download, which can take minutes. A send or a job that started since
+# must not be cut by the recreate: an automated upgrade defers again (the image is in the cache now).
+test_upgrade_continue_defers_when_work_started_during_the_download() {
+    printf 'DOCKER_IMAGE=gitea.hostedapp.org/broadcast/broadcast:2.0.0\n' > "$SANDBOX_ROOT/.image"
+    work_mock 1 0
+    local rc=0
+    sandbox_run "_upgrade_continue 2.5.0 --automated" >/dev/null || rc=$?
+
+    assert_equals "0" "$rc" "a deferral is not a cron failure"
+    harness_assert_not_called "docker compose up -d --no-deps" "the job container is not recreated"
+    assert_contains "$(cat "$SANDBOX_ROOT/.image")" ":2.0.0" "the old version keeps serving"
+    assert_equals "2.0.0" "$(cat "$SANDBOX_ROOT/.current_version")" ".current_version is the old version"
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"state":"deferred"' "the app shows the wait"
+    assert_equals "2.5.0" "$(sed -n '2p' "$SANDBOX_ROOT/.upgrade_deferred" 2>/dev/null)" "the retry knows the version"
+    assert_file_not_exists "$SANDBOX_ROOT/.image.next" "the download file is removed"
+}
+
+test_upgrade_continue_by_hand_stops_when_work_started_during_the_download() {
+    work_mock 0 1
+    local rc=0 output
+    output=$(sandbox_run "_upgrade_continue 2.5.0") || rc=$?
+
+    assert_not_equals "0" "$rc" "the operator sees that it did not complete"
+    harness_assert_not_called "docker compose up -d --no-deps" "nothing is recreated"
+    assert_equals "2.0.0" "$(cat "$SANDBOX_ROOT/.current_version")" ".current_version is the old version"
+    assert_contains "$output" "--force" "the operator is told how to go on"
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"state":"failed"' "the app is told"
+}
+
+test_upgrade_continue_with_force_recreates_although_work_runs() {
+    work_mock 2 1
+    local rc=0
+    sandbox_run "_upgrade_continue 2.5.0 --force" >/dev/null || rc=$?
+
+    assert_equals "0" "$rc" "--force goes on"
+    harness_assert_called "docker compose up -d --no-deps" "the containers are recreated"
 }
 
 # A version string comes from upgrade.txt (the app) or the command line: never raw into the JSON
@@ -551,18 +661,24 @@ run_upgrade_downgrade_tests() {
     run_test "test_update_refuses_a_dirty_tree_with_guidance" test_update_refuses_a_dirty_tree_with_guidance
     run_test "test_update_pulls_on_a_clean_tree" test_update_pulls_on_a_clean_tree
     run_test "test_upgrade_continue_failsafe_starts_a_stopped_service_on_pull_failure" test_upgrade_continue_failsafe_starts_a_stopped_service_on_pull_failure
-    run_test "test_upgrade_continue_failsafe_recreates_with_the_previous_image_on_pull_failure" test_upgrade_continue_failsafe_recreates_with_the_previous_image_on_pull_failure
-    run_test "test_upgrade_continue_failsafe_restarts_the_service_when_the_recreate_fails" test_upgrade_continue_failsafe_restarts_the_service_when_the_recreate_fails
+    run_test "test_upgrade_continue_failsafe_leaves_a_serving_stack_alone_on_pull_failure" test_upgrade_continue_failsafe_leaves_a_serving_stack_alone_on_pull_failure
+    run_test "test_upgrade_continue_failsafe_with_an_unknown_version_leaves_a_serving_stack_alone" test_upgrade_continue_failsafe_with_an_unknown_version_leaves_a_serving_stack_alone
+    run_test "test_upgrade_continue_failsafe_restores_and_restarts_when_the_recreate_fails" test_upgrade_continue_failsafe_restores_and_restarts_when_the_recreate_fails
     run_test "test_upgrade_continue_recreates_the_containers_exactly_once_on_success" test_upgrade_continue_recreates_the_containers_exactly_once_on_success
     run_test "test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success" test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success
     run_test "test_upgrade_updates_then_continues_in_the_new_script_without_a_stop" test_upgrade_updates_then_continues_in_the_new_script_without_a_stop
+    run_test "test_upgrade_passes_its_flags_to_the_new_script" test_upgrade_passes_its_flags_to_the_new_script
     run_test "test_upgrade_update_failure_never_touches_the_service" test_upgrade_update_failure_never_touches_the_service
     run_test "test_downgrade_continue_failsafe_restarts_service_on_pull_failure" test_downgrade_continue_failsafe_restarts_service_on_pull_failure
     run_test "test_upgrade_continue_reports_each_step_to_the_app" test_upgrade_continue_reports_each_step_to_the_app
     run_test "test_upgrade_continue_reports_a_failure_to_the_app" test_upgrade_continue_reports_a_failure_to_the_app
     run_test "test_upgrade_status_keeps_only_safe_characters_of_the_version" test_upgrade_status_keeps_only_safe_characters_of_the_version
     run_test "test_upgrade_continue_reports_done_only_when_the_app_answers" test_upgrade_continue_reports_done_only_when_the_app_answers
-    run_test "test_upgrade_continue_leaves_restarting_when_the_app_does_not_answer" test_upgrade_continue_leaves_restarting_when_the_app_does_not_answer
+    run_test "test_upgrade_continue_reports_slow_when_the_app_does_not_answer" test_upgrade_continue_reports_slow_when_the_app_does_not_answer
+    run_test "test_upgrade_continue_downloads_before_it_changes_the_pin" test_upgrade_continue_downloads_before_it_changes_the_pin
+    run_test "test_upgrade_continue_defers_when_work_started_during_the_download" test_upgrade_continue_defers_when_work_started_during_the_download
+    run_test "test_upgrade_continue_by_hand_stops_when_work_started_during_the_download" test_upgrade_continue_by_hand_stops_when_work_started_during_the_download
+    run_test "test_upgrade_continue_with_force_recreates_although_work_runs" test_upgrade_continue_with_force_recreates_although_work_runs
 
     local result
     print_test_summary
