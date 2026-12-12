@@ -403,6 +403,15 @@ test_upgrade_continue_recreates_the_containers_exactly_once_on_success() {
         "a running service is not started again"
 }
 
+# A reinstall (the same version) must restart the containers, as the stop/start before 3.17 did: a
+# plain `compose up -d` keeps a container whose image did not change (3.17.0 QA, lab: "took 1 s")
+test_upgrade_continue_recreates_the_containers_even_with_the_same_image() {
+    sandbox_run "_upgrade_continue 2.0.0" >/dev/null
+
+    harness_assert_called "docker compose up -d --no-deps --force-recreate" \
+        "the containers are recreated even when the image is the same"
+}
+
 test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success() {
     sandbox_run "_upgrade_continue 2.5.0" "export SYSTEMCTL_IS_ACTIVE_RC=3" >/dev/null
 
@@ -512,6 +521,18 @@ test_upgrade_continue_reports_a_failure_to_the_app() {
 
     assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json" 2>/dev/null)" '"state":"failed"' \
         "the app must see that the upgrade did not complete"
+}
+
+# The app marks the step that failed: a failed download is not a failed restart (3.17.0 QA: the screen
+# showed "Restart and update the database" in red after a download that failed)
+test_upgrade_continue_reports_which_step_failed() {
+    harness_mock su 'case "$*" in *"compose pull"*) exit 1 ;; esac; exit 0'
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || true
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"step":"downloading"' "the download failed"
+
+    harness_mock su 'case "$*" in *"up -d --no-deps"*) exit 1 ;; esac; exit 0'
+    sandbox_run "_upgrade_continue 2.5.0" >/dev/null || true
+    assert_contains "$(cat "$SANDBOX_ROOT/app/triggers/upgrade-status.json")" '"step":"restarting"' "the restart failed"
 }
 
 # "done" means Broadcast answers again: the new app runs its migrations and boots after the
@@ -665,6 +686,7 @@ run_upgrade_downgrade_tests() {
     run_test "test_upgrade_continue_failsafe_with_an_unknown_version_leaves_a_serving_stack_alone" test_upgrade_continue_failsafe_with_an_unknown_version_leaves_a_serving_stack_alone
     run_test "test_upgrade_continue_failsafe_restores_and_restarts_when_the_recreate_fails" test_upgrade_continue_failsafe_restores_and_restarts_when_the_recreate_fails
     run_test "test_upgrade_continue_recreates_the_containers_exactly_once_on_success" test_upgrade_continue_recreates_the_containers_exactly_once_on_success
+    run_test "test_upgrade_continue_recreates_the_containers_even_with_the_same_image" test_upgrade_continue_recreates_the_containers_even_with_the_same_image
     run_test "test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success" test_upgrade_continue_starts_a_stopped_service_exactly_once_on_success
     run_test "test_upgrade_updates_then_continues_in_the_new_script_without_a_stop" test_upgrade_updates_then_continues_in_the_new_script_without_a_stop
     run_test "test_upgrade_passes_its_flags_to_the_new_script" test_upgrade_passes_its_flags_to_the_new_script
@@ -672,6 +694,7 @@ run_upgrade_downgrade_tests() {
     run_test "test_downgrade_continue_failsafe_restarts_service_on_pull_failure" test_downgrade_continue_failsafe_restarts_service_on_pull_failure
     run_test "test_upgrade_continue_reports_each_step_to_the_app" test_upgrade_continue_reports_each_step_to_the_app
     run_test "test_upgrade_continue_reports_a_failure_to_the_app" test_upgrade_continue_reports_a_failure_to_the_app
+    run_test "test_upgrade_continue_reports_which_step_failed" test_upgrade_continue_reports_which_step_failed
     run_test "test_upgrade_status_keeps_only_safe_characters_of_the_version" test_upgrade_status_keeps_only_safe_characters_of_the_version
     run_test "test_upgrade_continue_reports_done_only_when_the_app_answers" test_upgrade_continue_reports_done_only_when_the_app_answers
     run_test "test_upgrade_continue_reports_slow_when_the_app_does_not_answer" test_upgrade_continue_reports_slow_when_the_app_does_not_answer

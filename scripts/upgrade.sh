@@ -62,7 +62,10 @@ _run_service_failsafe() {
     return 0
   fi
 
-  [ "$_FAILSAFE_OPERATION" = "Upgrade" ] && write_upgrade_status failed "$_FAILSAFE_TARGET"
+  # The step that failed, for the app's upgrade screen: before the recreate it is the download
+  local failed_step="downloading"
+  [ -n "$_FAILSAFE_TOUCHED" ] && failed_step="restarting"
+  [ "$_FAILSAFE_OPERATION" = "Upgrade" ] && write_upgrade_status failed "$_FAILSAFE_TARGET" "\"step\":\"$failed_step\""
   rm -f /opt/broadcast/.image.next
 
   # Point .image back at the version whose image is already in the local
@@ -89,7 +92,8 @@ _run_service_failsafe() {
 # Brings the Broadcast containers up on the image in .image.
 # - The service runs (an upgrade never stops it): recreate every service of the active profiles but
 #   postgres (app, job, and plugins and egress when the runtime profile is on: they run the same
-#   image). postgres keeps running, so the site is down only while the containers are swapped;
+#   image). --force-recreate: a reinstall (the same image) restarts them too, as the stop/start before
+#   3.17 did. postgres keeps running, so the site is down only while the containers are swapped;
 #   Thruster then serves public/502.html until Puma answers. The unit's foreground `compose up`
 #   stays active beside this (tested in a VM, tests/poc/upgrade_downtime_poc.sh).
 # - The service is stopped (a downgrade, or the upgrade() of an older script that stopped it):
@@ -97,7 +101,7 @@ _run_service_failsafe() {
 _start_broadcast_containers() {
   if systemctl is-active --quiet broadcast; then
     echo -e "\e[33mRecreating the Broadcast containers on the new image (postgres keeps running)...\e[0m"
-    su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose up -d --no-deps $(docker compose config --services | grep -vx postgres)'
+    su - broadcast -c 'cd /opt/broadcast && set -a && source .image && set +a && docker compose up -d --no-deps --force-recreate $(docker compose config --services | grep -vx postgres)'
   else
     echo -e "\e[33mStarting Broadcast service...\e[0m"
     systemctl start broadcast
