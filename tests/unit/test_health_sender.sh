@@ -89,6 +89,16 @@ test_full_report_follows_an_enabled_handshake() {
     harness_assert_called "system[reboot_required]=false" "reboot state must be included"
 }
 
+# Since Broadcast 3.17 (Thruster 0.1.28) plain HTTP for a host that is not the install's domain gets
+# 421, not the 301 redirect: the reported Thruster code must come from a request for the domain
+test_the_thruster_probe_names_the_domain() {
+    sandbox_run "health" >/dev/null   # handshake -> enabled
+    sandbox_run "health" >/dev/null   # first full report, with the probes
+
+    harness_assert_called "Host: test.example.com http://localhost/up" \
+        "the Thruster probe must name the install's domain"
+}
+
 test_disabled_handshake_stays_in_handshake_mode_for_an_hour() {
     sandbox_run "health" 'export HEALTH_MOCK_RESPONSE="{\"monitoring\":\"disabled\"}"' >/dev/null
     sandbox_run "health" >/dev/null
@@ -270,6 +280,7 @@ run_health_sender_tests() {
 
     run_test "test_fresh_install_handshakes_without_any_health_data" test_fresh_install_handshakes_without_any_health_data
     run_test "test_full_report_follows_an_enabled_handshake" test_full_report_follows_an_enabled_handshake
+    run_test "test_the_thruster_probe_names_the_domain" test_the_thruster_probe_names_the_domain
     run_test "test_disabled_handshake_stays_in_handshake_mode_for_an_hour" test_disabled_handshake_stays_in_handshake_mode_for_an_hour
     run_test "test_kill_switch_silences_the_sender_entirely" test_kill_switch_silences_the_sender_entirely
     run_test "test_existing_reporting_installs_skip_the_handshake" test_existing_reporting_installs_skip_the_handshake

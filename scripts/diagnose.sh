@@ -499,7 +499,10 @@ function diagnose() {
   # 18. Layered probes
   local puma_code thruster_code https_code="skipped"
   puma_code=$(docker exec app curl -s -o /dev/null -w "%{http_code}" -m 10 http://localhost:3000/up 2>/dev/null) || puma_code="000"
-  thruster_code=$(curl -s -o /dev/null -w "%{http_code}" -m 10 http://localhost/up 2>/dev/null) || thruster_code="000"
+  # The domain as the Host: since Broadcast 3.17 (Thruster 0.1.28) plain HTTP for another host gets 421
+  local host_args=()
+  [ -n "$domain" ] && host_args=(-H "Host: $domain")
+  thruster_code=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "${host_args[@]}" http://localhost/up 2>/dev/null) || thruster_code="000"
   if [ -n "$domain" ]; then
     https_code=$(curl -sk --resolve "$domain:443:127.0.0.1" -o /dev/null -w "%{http_code}" -m 35 "https://$domain/up" 2>/dev/null) || https_code="000"
   fi

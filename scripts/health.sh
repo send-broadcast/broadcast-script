@@ -111,7 +111,10 @@ function health() {
   # --- Probe each layer ---------------------------------------------------
   local puma thruster https
   puma=$(docker exec app curl -s -o /dev/null -w "%{http_code}" -m 10 http://localhost:3000/up 2>/dev/null) || puma="000"
-  thruster=$(curl -s -o /dev/null -w "%{http_code}" -m 10 http://localhost/up 2>/dev/null) || thruster="000"
+  # The domain as the Host: since Broadcast 3.17 (Thruster 0.1.28) plain HTTP for another host gets 421
+  local host_args=()
+  [ -n "$domain" ] && host_args=(-H "Host: $domain")
+  thruster=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "${host_args[@]}" http://localhost/up 2>/dev/null) || thruster="000"
   https=$(curl -sk --resolve "$domain:443:127.0.0.1" -o /dev/null -w "%{http_code}" -m 20 "https://$domain/up" 2>/dev/null) || https="000"
 
   # --- Verdict with hysteresis -------------------------------------------

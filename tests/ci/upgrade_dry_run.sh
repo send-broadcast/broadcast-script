@@ -28,9 +28,15 @@ done
 [ -s /root/license ] || fail "/root/license is missing"
 [ -f /run/.containerenv ] || systemd-detect-virt --container --quiet || fail "not inside a container; refusing to install on this machine"
 
+# Up = Thruster answers on port 80 for the install's domain, AND Puma answers /up. The Host must be
+# the domain: since Broadcast 3.17 (Thruster 0.1.28) plain HTTP for another host (localhost, an IP)
+# gets 421 Misdirected Request instead of a redirect. A redirect to https counts: the container has
+# no certificate, so https cannot be checked here.
 wait_up() {
   for _ in $(seq 1 40); do
-    curl -sf http://localhost/up >/dev/null && return 0
+    curl -sf -o /dev/null -H "Host: $DOMAIN" http://localhost/up \
+      && docker exec app curl -fsS -m 5 -o /dev/null http://localhost:3000/up 2>/dev/null \
+      && return 0
     sleep 10
   done
   return 1

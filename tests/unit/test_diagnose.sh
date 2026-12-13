@@ -266,6 +266,15 @@ export CURL_MOCK_HTTP_CODE=301' >/dev/null
     fi
 }
 
+# Since Broadcast 3.17 (Thruster 0.1.28) plain HTTP for a host that is not the install's domain gets
+# 421 Misdirected Request, not the 301 redirect. The probe sends the domain, as a browser does.
+test_diagnose_probes_thruster_with_the_domain_as_host() {
+    sandbox_run "diagnose" >/dev/null
+
+    harness_assert_called "Host: test.example.com http://localhost/up" \
+        "the Thruster probe must name the install's domain"
+}
+
 test_diagnose_prints_copy_paste_report() {
     # Customers paste better than they attach (TROUBLESHOOT.md friction 6):
     # stdout must end with a clearly delimited report — summary, probes,
@@ -894,6 +903,7 @@ run_diagnose_tests() {
     run_test "test_diagnose_flags_thruster_up_puma_down_fingerprint" test_diagnose_flags_thruster_up_puma_down_fingerprint
     run_test "test_diagnose_reports_healthy_when_all_probes_pass" test_diagnose_reports_healthy_when_all_probes_pass
     run_test "test_diagnose_treats_thruster_301_redirect_as_healthy" test_diagnose_treats_thruster_301_redirect_as_healthy
+    run_test "test_diagnose_probes_thruster_with_the_domain_as_host" test_diagnose_probes_thruster_with_the_domain_as_host
     run_test "test_diagnose_prints_copy_paste_report" test_diagnose_prints_copy_paste_report
     run_test "test_diagnose_includes_oom_check_and_system_state" test_diagnose_includes_oom_check_and_system_state
     run_test "test_diagnose_records_identity" test_diagnose_records_identity
